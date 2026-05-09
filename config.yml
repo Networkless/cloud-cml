@@ -31,7 +31,7 @@ aws:
 azure:
   resource_group: resource-group-name
   size: Standard_D4d_v4
-  size_compute: unused_at_the_moment
+  size_compute: Standard_D4d_v4
   storage_account: storage-account-name
   container_name: container-name
 
