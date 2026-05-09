@@ -5,6 +5,12 @@
 #
 
 locals {
+  num_computes = var.options.cfg.cluster.enable_cluster ? var.options.cfg.cluster.number_of_compute_nodes : 0
+  compute_hostnames = [
+    for i in range(1, local.num_computes + 1) :
+    format("%s-%d", var.options.cfg.cluster.compute_hostname_prefix, i)
+  ]
+
   # late binding required as the token is only known within the module
   vars = templatefile("${path.module}/../data/vars.sh", {
     cfg = merge(
@@ -25,6 +31,17 @@ locals {
     }
   )
 
+  cml_config_compute = [for compute_hostname in local.compute_hostnames : templatefile("${path.module}/../data/virl2-base-config.yml", {
+    hostname      = compute_hostname,
+    is_controller = false,
+    is_compute    = true,
+    cfg = merge(
+      var.options.cfg,
+      { sas_token = data.azurerm_storage_account_sas.cml.sas }
+    )
+    }
+  )]
+
   # Ensure there's no tabs in the template file! Also ensure that the list of
   # reference platforms has no single quotes in the file names or keys (should
   # be reasonable, but you never know...)
@@ -42,7 +59,19 @@ locals {
     path          = path.module
   })
 
-  # vmname     = "cml-${var.options.rand_id}"
+  cloud_config_compute = [for i in range(0, local.num_computes) : templatefile("${path.module}/../data/cloud-config.txt", {
+    vars          = local.vars
+    cml_config    = local.cml_config_compute[i]
+    cfg           = var.options.cfg
+    cml           = var.options.cml
+    common        = var.options.common
+    copyfile      = var.options.copyfile
+    del           = var.options.del
+    interface_fix = var.options.interface_fix
+    extras        = var.options.extras
+    hostname      = local.compute_hostnames[i]
+    path          = path.module
+  })]
 }
 
 # this references an existing resource group
@@ -90,6 +119,10 @@ data "azurerm_storage_account_sas" "cml" {
     filter  = false
   }
 }
+
+# ============================================================
+# Security groups
+# ============================================================
 
 resource "azurerm_network_security_group" "cml" {
   name                = "cml-sg-${var.options.rand_id}"
@@ -141,12 +174,33 @@ resource "azurerm_network_security_rule" "cml_patty_udp" {
   network_security_group_name = azurerm_network_security_group.cml.name
 }
 
-resource "azurerm_public_ip" "cml" {
-  name                = "cml-pub-ip-${var.options.rand_id}"
-  resource_group_name = data.azurerm_resource_group.cml.name
+# Separate NSG for the cluster subnet — permit all intra-VNet traffic so CML
+# nodes can reach each other on the cluster interface (eth1) without restriction.
+resource "azurerm_network_security_group" "cml_cluster" {
+  count               = var.options.cfg.cluster.enable_cluster ? 1 : 0
+  name                = "cml-cluster-sg-${var.options.rand_id}"
   location            = data.azurerm_resource_group.cml.location
-  allocation_method   = "Dynamic"
+  resource_group_name = data.azurerm_resource_group.cml.name
 }
+
+resource "azurerm_network_security_rule" "cml_cluster_inbound" {
+  count                       = var.options.cfg.cluster.enable_cluster ? 1 : 0
+  name                        = "cluster-inbound"
+  priority                    = 100
+  direction                   = "Inbound"
+  access                      = "Allow"
+  protocol                    = "*"
+  source_port_range           = "*"
+  destination_port_range      = "*"
+  source_address_prefix       = "10.0.0.0/16"
+  destination_address_prefix  = "*"
+  resource_group_name         = data.azurerm_resource_group.cml.name
+  network_security_group_name = azurerm_network_security_group.cml_cluster[0].name
+}
+
+# ============================================================
+# Virtual network and subnets
+# ============================================================
 
 resource "azurerm_virtual_network" "cml" {
   name                = "cml-network-${var.options.rand_id}"
@@ -155,6 +209,7 @@ resource "azurerm_virtual_network" "cml" {
   resource_group_name = data.azurerm_resource_group.cml.name
 }
 
+# Controller subnet — public-facing, holds the controller's primary NIC (eth0)
 resource "azurerm_subnet" "cml" {
   name                 = "internal"
   resource_group_name  = data.azurerm_resource_group.cml.name
@@ -162,6 +217,80 @@ resource "azurerm_subnet" "cml" {
   address_prefixes     = ["10.0.2.0/24"]
 }
 
+# Private subnet for compute nodes — no public IPs, outbound via NAT gateway
+resource "azurerm_subnet" "cml_compute" {
+  count                = local.num_computes > 0 ? 1 : 0
+  name                 = "cml-compute-${var.options.rand_id}"
+  resource_group_name  = data.azurerm_resource_group.cml.name
+  virtual_network_name = azurerm_virtual_network.cml.name
+  address_prefixes     = ["10.0.3.0/24"]
+}
+
+# Dedicated subnet for cluster inter-node communication (eth1 on all nodes)
+resource "azurerm_subnet" "cml_cluster" {
+  count                = var.options.cfg.cluster.enable_cluster ? 1 : 0
+  name                 = "cml-cluster-${var.options.rand_id}"
+  resource_group_name  = data.azurerm_resource_group.cml.name
+  virtual_network_name = azurerm_virtual_network.cml.name
+  address_prefixes     = ["10.0.4.0/24"]
+}
+
+resource "azurerm_subnet_network_security_group_association" "cml_cluster" {
+  count                     = var.options.cfg.cluster.enable_cluster ? 1 : 0
+  subnet_id                 = azurerm_subnet.cml_cluster[0].id
+  network_security_group_id = azurerm_network_security_group.cml_cluster[0].id
+}
+
+# ============================================================
+# NAT gateway — gives compute nodes outbound internet access
+# without requiring individual public IPs
+# ============================================================
+
+resource "azurerm_public_ip" "cml_nat" {
+  count               = local.num_computes > 0 ? 1 : 0
+  name                = "cml-nat-ip-${var.options.rand_id}"
+  resource_group_name = data.azurerm_resource_group.cml.name
+  location            = data.azurerm_resource_group.cml.location
+  allocation_method   = "Static"
+  sku                 = "Standard"
+}
+
+resource "azurerm_nat_gateway" "cml_compute" {
+  count               = local.num_computes > 0 ? 1 : 0
+  name                = "cml-nat-gw-${var.options.rand_id}"
+  resource_group_name = data.azurerm_resource_group.cml.name
+  location            = data.azurerm_resource_group.cml.location
+  sku_name            = "Standard"
+}
+
+resource "azurerm_nat_gateway_public_ip_association" "cml_compute" {
+  count                = local.num_computes > 0 ? 1 : 0
+  nat_gateway_id       = azurerm_nat_gateway.cml_compute[0].id
+  public_ip_address_id = azurerm_public_ip.cml_nat[0].id
+}
+
+resource "azurerm_subnet_nat_gateway_association" "cml_compute" {
+  count          = local.num_computes > 0 ? 1 : 0
+  subnet_id      = azurerm_subnet.cml_compute[0].id
+  nat_gateway_id = azurerm_nat_gateway.cml_compute[0].id
+}
+
+# ============================================================
+# Public IP for the controller
+# ============================================================
+
+resource "azurerm_public_ip" "cml" {
+  name                = "cml-pub-ip-${var.options.rand_id}"
+  resource_group_name = data.azurerm_resource_group.cml.name
+  location            = data.azurerm_resource_group.cml.location
+  allocation_method   = "Dynamic"
+}
+
+# ============================================================
+# Network interfaces — controller
+# ============================================================
+
+# eth0: internet-facing NIC on the controller
 resource "azurerm_network_interface" "cml" {
   name                = "cml-nic-${var.options.rand_id}"
   location            = data.azurerm_resource_group.cml.location
@@ -175,40 +304,75 @@ resource "azurerm_network_interface" "cml" {
   }
 }
 
-# Connect the security group to the network interface
 resource "azurerm_network_interface_security_group_association" "cml" {
   network_interface_id      = azurerm_network_interface.cml.id
   network_security_group_id = azurerm_network_security_group.cml.id
 }
+
+# eth1: cluster NIC on the controller — only created when clustering is enabled.
+# interface_fix.py assigns the second NIC (higher route-metric) as cluster_interface.
+resource "azurerm_network_interface" "cml_controller_cluster" {
+  count               = var.options.cfg.cluster.enable_cluster ? 1 : 0
+  name                = "cml-controller-cluster-nic-${var.options.rand_id}"
+  location            = data.azurerm_resource_group.cml.location
+  resource_group_name = data.azurerm_resource_group.cml.name
+
+  ip_configuration {
+    name                          = "cluster"
+    subnet_id                     = azurerm_subnet.cml_cluster[0].id
+    private_ip_address_allocation = "Dynamic"
+  }
+}
+
+# ============================================================
+# Network interfaces — compute nodes
+# ============================================================
+
+# eth0: private NIC — outbound via the NAT gateway, no public IP
+resource "azurerm_network_interface" "cml_compute" {
+  count               = local.num_computes
+  name                = "cml-compute-${count.index + 1}-nic-${var.options.rand_id}"
+  location            = data.azurerm_resource_group.cml.location
+  resource_group_name = data.azurerm_resource_group.cml.name
+
+  ip_configuration {
+    name                          = "internal"
+    subnet_id                     = azurerm_subnet.cml_compute[0].id
+    private_ip_address_allocation = "Dynamic"
+  }
+}
+
+resource "azurerm_network_interface_security_group_association" "cml_compute" {
+  count                     = local.num_computes
+  network_interface_id      = azurerm_network_interface.cml_compute[count.index].id
+  network_security_group_id = azurerm_network_security_group.cml.id
+}
+
+# eth1: cluster NIC — same cluster subnet as the controller
+resource "azurerm_network_interface" "cml_compute_cluster" {
+  count               = local.num_computes
+  name                = "cml-compute-${count.index + 1}-cluster-nic-${var.options.rand_id}"
+  location            = data.azurerm_resource_group.cml.location
+  resource_group_name = data.azurerm_resource_group.cml.name
+
+  ip_configuration {
+    name                          = "cluster"
+    subnet_id                     = azurerm_subnet.cml_cluster[0].id
+    private_ip_address_allocation = "Dynamic"
+  }
+}
+
+# ============================================================
+# Virtual machines
+# ============================================================
 
 resource "azurerm_linux_virtual_machine" "cml" {
   name                = var.options.cfg.common.controller_hostname
   resource_group_name = data.azurerm_resource_group.cml.name
   location            = data.azurerm_resource_group.cml.location
 
-  # size                = "Standard_F2"
-  # https://learn.microsoft.com/en-us/virtualization/hyper-v-on-windows/user-guide/nested-virtualization
-  # https://learn.microsoft.com/en-us/azure/virtual-machines/dv5-dsv5-series
-  # Size	vCPU	Memory: GiB	Temp storage (SSD) GiB	Max data disks	Max NICs	Max network bandwidth (Mbps)
-  # Standard_D2_v5	2	8	Remote Storage Only	4	2	12500
-  # Standard_D4_v5	4	16	Remote Storage Only	8	2	12500
-  # Standard_D8_v5	8	32	Remote Storage Only	16	4	12500
-  # Standard_D16_v5	16	64	Remote Storage Only	32	8	12500
-  # Standard_D32_v5	32	128	Remote Storage Only	32	8	16000
-  # Standard_D48_v5	48	192	Remote Storage Only	32	8	24000
-  # Standard_D64_v5	64	256	Remote Storage Only	32	8	30000
-  # Standard_D96_v5	96	384	Remote Storage Only	32	8	35000
-  #
   # https://learn.microsoft.com/en-us/azure/virtual-machines/ddv4-ddsv4-series
-  # Size	vCPU	Memory: GiB	Temp storage (SSD) GiB	Max data disks	Max temp storage throughput: IOPS/MBps*	Max NICs	Expected network bandwidth (Mbps)
-  # Standard_D2d_v41	2	8	75  	4	9000/125	2	5000
-  # Standard_D4d_v4     4	16	150 	8	19000/250	2	10000
-  # Standard_D8d_v4     8	32	300 	16	38000/500	4	12500
-  # Standard_D16d_v4	16	64	600 	32	75000/1000	8	12500
-  # Standard_D32d_v4	32	128	1200	32	150000/2000	8	16000
-  # Standard_D48d_v4	48	192	1800	32	225000/3000	8	24000
-  # Standard_D64d_v4	64	256	2400	32	300000/4000	8	30000
-
+  # (Ddv4 series supports nested virtualisation required by CML)
   size = var.options.cfg.azure.size
 
   # uncomment this block for diagnostics and serial console access to the VM
@@ -216,14 +380,20 @@ resource "azurerm_linux_virtual_machine" "cml" {
   # }
 
   admin_username = "ubuntu"
-  network_interface_ids = [
+
+  # The first NIC in this list is the primary. When clustering is enabled the
+  # cluster NIC (eth1) is appended so interface_fix.py can identify it by its
+  # higher route-metric and set it as cluster_interface in virl2-base-config.yml.
+  network_interface_ids = var.options.cfg.cluster.enable_cluster ? [
+    azurerm_network_interface.cml.id,
+    azurerm_network_interface.cml_controller_cluster[0].id,
+  ] : [
     azurerm_network_interface.cml.id,
   ]
 
   admin_ssh_key {
     username   = "ubuntu"
     public_key = data.azurerm_ssh_public_key.cml.public_key
-    # public_key = file("~/.ssh/id_rsa.pub")
   }
 
   os_disk {
@@ -243,6 +413,52 @@ resource "azurerm_linux_virtual_machine" "cml" {
   custom_data = data.cloudinit_config.azure_ud.rendered
 }
 
+resource "azurerm_linux_virtual_machine" "cml_compute" {
+  count               = local.num_computes
+  name                = local.compute_hostnames[count.index]
+  resource_group_name = data.azurerm_resource_group.cml.name
+  location            = data.azurerm_resource_group.cml.location
+
+  size = var.options.cfg.azure.size_compute
+
+  admin_username = "ubuntu"
+
+  # eth0 (primary, NAT outbound) must be listed first so the controller's
+  # public IP NIC remains the primary on the controller; eth1 becomes the
+  # cluster interface picked up by interface_fix.py.
+  network_interface_ids = [
+    azurerm_network_interface.cml_compute[count.index].id,
+    azurerm_network_interface.cml_compute_cluster[count.index].id,
+  ]
+
+  admin_ssh_key {
+    username   = "ubuntu"
+    public_key = data.azurerm_ssh_public_key.cml.public_key
+  }
+
+  os_disk {
+    caching              = "ReadWrite"
+    storage_account_type = "Standard_LRS"
+    disk_size_gb         = var.options.cfg.cluster.compute_disk_size
+  }
+
+  source_image_reference {
+    publisher = "Canonical"
+    offer     = "0001-com-ubuntu-server-focal"
+    sku       = "20_04-lts"
+    version   = "latest"
+  }
+
+  # Computes must start after the controller so CML cluster join succeeds
+  depends_on = [azurerm_linux_virtual_machine.cml]
+
+  custom_data = data.cloudinit_config.azure_ud_compute[count.index].rendered
+}
+
+# ============================================================
+# SSH key and cloud-init data sources
+# ============================================================
+
 data "azurerm_ssh_public_key" "cml" {
   name                = var.options.cfg.common.key_name
   resource_group_name = data.azurerm_resource_group.cml.name
@@ -257,5 +473,18 @@ data "cloudinit_config" "azure_ud" {
     content_type = "text/cloud-config"
 
     content = local.cloud_config
+  }
+}
+
+data "cloudinit_config" "azure_ud_compute" {
+  gzip          = true
+  base64_encode = true # always true if gzip is true
+  count         = local.num_computes
+
+  part {
+    filename     = "cloud-config.yaml"
+    content_type = "text/cloud-config"
+
+    content = local.cloud_config_compute[count.index]
   }
 }
